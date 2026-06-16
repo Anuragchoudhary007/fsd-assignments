@@ -52,6 +52,9 @@ class BookingServiceApplicationTests {
     @Autowired
     private ObjectMapper objectMapper;
 
+    @Autowired
+    private org.springframework.cache.CacheManager cacheManager;
+
     private String showId;
 
     @BeforeEach
@@ -59,6 +62,9 @@ class BookingServiceApplicationTests {
         bookingRepository.deleteAll();
         showSeatRepository.deleteAll();
         showRepository.deleteAll();
+        if (cacheManager != null) {
+            cacheManager.getCacheNames().forEach(name -> cacheManager.getCache(name).clear());
+        }
 
         Show show = Show.builder()
                 .movieId("movie-123")
@@ -200,5 +206,29 @@ class BookingServiceApplicationTests {
 
         assertEquals(1, successCount.get(), "Exactly one user should succeed in booking the seat");
         assertEquals(numberOfThreads - 1, failureCount.get(), "All other concurrent users should be rejected");
+    }
+
+    @Test
+    void testShowAndSeatCachingAndEviction() throws Exception {
+        // Query seats (populates cache)
+        mockMvc.perform(get("/booking/show/" + showId + "/seats")
+                        .header("X-User-Email", "user@test.com")
+                        .header("X-User-Role", "USER"))
+                .andExpect(status().isOk());
+
+        org.springframework.cache.Cache seatsCache = cacheManager.getCache("seats");
+        org.junit.jupiter.api.Assertions.assertNotNull(seatsCache);
+        org.junit.jupiter.api.Assertions.assertNotNull(seatsCache.get(showId));
+
+        // Perform lock (evicts cache)
+        LockRequest lockRequest = new LockRequest(showId, Collections.singletonList("seat-A1"));
+        mockMvc.perform(post("/booking/lock")
+                        .header("X-User-Email", "user@test.com")
+                        .header("X-User-Role", "USER")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(lockRequest)))
+                .andExpect(status().isCreated());
+
+        org.junit.jupiter.api.Assertions.assertNull(seatsCache.get(showId));
     }
 }

@@ -33,12 +33,18 @@ class MovieServiceApplicationTests {
     private LocationRepository locationRepository;
 
     @Autowired
+    private org.springframework.cache.CacheManager cacheManager;
+
+    @Autowired
     private ObjectMapper objectMapper;
 
     @BeforeEach
     void cleanDatabase() {
         movieRepository.deleteAll();
         locationRepository.deleteAll();
+        if (cacheManager != null) {
+            cacheManager.getCacheNames().forEach(name -> cacheManager.getCache(name).clear());
+        }
     }
 
     @Test
@@ -131,5 +137,43 @@ class MovieServiceApplicationTests {
                         .content(objectMapper.writeValueAsString(location)))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.error", is("Forbidden")));
+    }
+
+    @Test
+    void testMovieCachingAndEviction() throws Exception {
+        Movie movie = Movie.builder()
+                .title("CacheTestMovie")
+                .genre("Sci-Fi")
+                .duration(120)
+                .rating(8.0)
+                .releaseDate(LocalDate.of(2026, 1, 1))
+                .build();
+        Movie saved = movieRepository.save(movie);
+
+        mockMvc.perform(get("/movies/" + saved.getId())
+                        .header("X-User-Email", "user@example.com")
+                        .header("X-User-Role", "USER"))
+                .andExpect(status().isOk());
+
+        org.springframework.cache.Cache moviesCache = cacheManager.getCache("movies");
+        org.junit.jupiter.api.Assertions.assertNotNull(moviesCache);
+        org.junit.jupiter.api.Assertions.assertNotNull(moviesCache.get(saved.getId()));
+
+        Movie details = Movie.builder()
+                .title("CacheTestMovieUpdated")
+                .genre("Sci-Fi")
+                .duration(120)
+                .rating(8.0)
+                .releaseDate(LocalDate.of(2026, 1, 1))
+                .build();
+
+        mockMvc.perform(put("/movies/" + saved.getId())
+                        .header("X-User-Email", "admin@example.com")
+                        .header("X-User-Role", "ADMIN")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(details)))
+                .andExpect(status().isOk());
+
+        org.junit.jupiter.api.Assertions.assertNull(moviesCache.get(saved.getId()));
     }
 }

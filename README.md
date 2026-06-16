@@ -1,6 +1,6 @@
-# API Gateway, Movie Catalog & Booking Service (MongoDB + Concurrent Lock) - Day 06
+# API Gateway, Catalog, Booking Service & Redis Caching Optimization - Day 07
 
-This repository contains a secure, production-ready **Microservices Architecture** with MongoDB persistence, centralized routing via API Gateway, Role-Based Access Control (RBAC), and transactional seat locking to prevent double bookings.
+This repository contains a secure, production-ready **Microservices Architecture** with MongoDB persistence, centralized routing via API Gateway, Role-Based Access Control (RBAC), transactional seat locking to prevent double bookings, and optimized read performance using **Redis Caching**.
 
 ---
 
@@ -17,23 +17,52 @@ graph TD
     MovieService -->|Reads/Writes| CatalogDB[(MongoDB: catalog_db)]
     BookingService -->|Reads/Writes| BookingDB[(MongoDB: booking_db)]
     BookingService -->|RestTemplate GET /movies, /screens, /seats| MovieService
+
+    MovieService -->|Caches Lists & Details| Redis[(Redis Server: 6379)]
+    BookingService -->|Caches Shows & Seat Layouts| Redis
 ```
 
 1. **`api-gateway` (Port 8080)**: Central gateway that intercepts client requests, performs JWT signature checks, and propagates authorization details (`X-User-Email`, `X-User-Role`) downstream.
 2. **`auth-service` (Port 8081)**: Issue-point for user signup/login and JWT credentials generation.
-3. **`movie-service` (Port 8082)**: Handles MongoDB CRUD operations for Locations, Theatres, Screens, Seats, and Movies. Restricts mutating requests based on role headers.
-4. **`booking-service` (Port 8083)**: Manages movie screening schedules (Shows), dynamic seat layout status, and the ticket purchase workflow with atomic locking logic to prevent double bookings.
+3. **`movie-service` (Port 8082)**: Handles MongoDB CRUD operations for Locations, Theatres, Screens, Seats, and Movies. Caches frequently read lists and detail lookups in Redis.
+4. **`booking-service` (Port 8083)**: Manages movie screening schedules (Shows), dynamic seat layouts, and ticket purchases with atomic locking to prevent double bookings. Caches show details and seat availability layout in Redis, invalidating them programmatically upon state transitions.
 
 ---
 
-## Service Port & MongoDB Configurations
+## Service Port & MongoDB / Redis Configurations
 
-| Service Name | Port | Database | Authentication |
+| Service Name | Port | Database / Cache | Authentication |
 | :--- | :--- | :--- | :--- |
 | **`api-gateway`** | `8080` | None | N/A (Token Validation Point) |
 | **`auth-service`** | `8081` | H2 (In-memory) | Public |
-| **`movie-service`** | `8082` | MongoDB (`mongodb://localhost:27017/catalog_db`) | Secured (Requires Gateway Headers) |
-| **`booking-service`**| `8083` | MongoDB (`mongodb://localhost:27017/booking_db`) | Secured (Requires Gateway Headers) |
+| **`movie-service`** | `8082` | MongoDB (`catalog_db`) & Redis (`localhost:6379`) | Secured (Requires Gateway Headers) |
+| **`booking-service`**| `8083` | MongoDB (`booking_db`) & Redis (`localhost:6379`) | Secured (Requires Gateway Headers) |
+
+---
+
+## Redis Caching & Consistency Strategy
+
+To optimize system read operations, Redis caching is applied to high-read APIs across the services.
+
+### 1. Serialization
+Custom `RedisConfig` classes are configured in both `movie-service` and `booking-service` to use `GenericJackson2JsonRedisSerializer`. The configured `ObjectMapper` is enhanced with the `JavaTimeModule` to serialize/deserialize Java 8 time classes (e.g. `LocalDate` and `LocalDateTime`) cleanly and registers polymorphic type info (`NON_FINAL`) to facilitate seamless class conversion.
+
+### 2. Caching Policies
+
+#### Movie Catalog Service (`movie-service`)
+*   **`movies_list`** (Key: `{page, size, sortBy, direction}`): Caches the complete paginated movie list. Evicted on movie creation, updates, and deletion (`allEntries = true`).
+*   **`movies_search`** (Key: `{title, genre, page, size, sortBy, direction}`): Caches search results. Evicted on movie creation, updates, and deletion (`allEntries = true`).
+*   **`movies`** (Key: `#id`): Caches single movie lookups. Evicted on movie updates and deletion.
+*   **`theatres_list`** (Key: `{locationId, page, size, sortBy, direction}`): Caches the paginated theatres list. Evicted on theatre creation, updates, and deletion (`allEntries = true`).
+*   **`theatres`** (Key: `#id`): Caches single theatre lookups. Evicted on theatre updates and deletion.
+
+*Note: Since Spring Data's `PageImpl` lacks default creators for Jackson deserialization, a custom `RestPage<T>` wrapper is implemented to handle paginated results cleanly when retrieved from Redis.*
+
+#### Booking Service (`booking-service`)
+*   **`shows_list`**: Caches show listings. Evicted on show creation.
+*   **`shows`** (Key: `#id`): Caches single show lookups.
+*   **`seats`** (Key: `#showId`): Caches seat layout availability for a specific show. 
+    *   **Eviction Policy**: Crucial for consistency. Because seat status changes frequently during booking states (`LOCKED`, `BOOKED`, `AVAILABLE`), the `seats::showId` cache is evicted immediately when a user initiates a lock (`/booking/lock`), confirms a booking (`/booking/confirm`), or cancels a booking (`/booking/cancel`).
 
 ---
 
@@ -82,21 +111,38 @@ To prevent two concurrent threads from booking the same seat:
 
 ## Running the Architecture Locally
 
-Ensure you have **MongoDB** installed and running on port `27017` (`mongod`), along with **Java 17**.
+Ensure you have **MongoDB** running on port `27017` (`mongod`), **Redis** running on port `6379` (`redis-server`), along with **Java 17**.
 
 Start the services in individual terminals:
 ```bash
-# 1. Run Auth Service
+# 1. Start Redis Server
+redis-server
+
+# 2. Run Auth Service
 cd auth-service && ./mvnw spring-boot:run
 
-# 2. Run Movie Service (Catalog)
+# 3. Run Movie Service (Catalog)
 cd movie-service && ./mvnw spring-boot:run
 
-# 3. Run Booking Service
+# 4. Run Booking Service
 cd booking-service && ./mvnw spring-boot:run
 
-# 4. Run API Gateway
+# 5. Run API Gateway
 cd api-gateway && ./mvnw spring-boot:run
+```
+
+---
+
+## Running Caching Verification Tests
+
+Automated integration tests check Redis caching and eviction mechanisms:
+
+```bash
+# Verify Movie Catalog caching & page serialization
+cd movie-service && ./mvnw test
+
+# Verify Booking seat-layout caching and eviction
+cd booking-service && ./mvnw test
 ```
 
 ---
