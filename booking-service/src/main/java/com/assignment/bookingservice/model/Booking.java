@@ -11,7 +11,7 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class Booking {
     private Long id;
-    private Long movieId;
+    private String movieId;
     private String movieTitle;
     private String userEmail;
     private String showTime;
