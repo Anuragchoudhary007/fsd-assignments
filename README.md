@@ -1,6 +1,6 @@
-# API Gateway & Movie Catalog Service (MongoDB + RBAC) - Day 05
+# API Gateway, Movie Catalog & Booking Service (MongoDB + Concurrent Lock) - Day 06
 
-This repository contains a secure, production-ready **Microservices Architecture** with MongoDB persistence, centralized routing via API Gateway, and Role-Based Access Control (RBAC).
+This repository contains a secure, production-ready **Microservices Architecture** with MongoDB persistence, centralized routing via API Gateway, Role-Based Access Control (RBAC), and transactional seat locking to prevent double bookings.
 
 ---
 
@@ -12,16 +12,17 @@ graph TD
     
     Gateway -->|/auth/**| AuthService[auth-service: 8081]
     Gateway -->|/movies/**, /locations/**,<br> /theatres/**, /screens/**, /seats/**| MovieService[movie-service: 8082]
-    Gateway -->|/booking/**| BookingService[booking-service: 8083]
+    Gateway -->|/booking/**, /shows/**| BookingService[booking-service: 8083]
 
-    MovieService -->|Reads/Writes| MongoDB[(MongoDB: 27017)]
-    BookingService -->|RestTemplate GET /movies/{id}| MovieService
+    MovieService -->|Reads/Writes| CatalogDB[(MongoDB: catalog_db)]
+    BookingService -->|Reads/Writes| BookingDB[(MongoDB: booking_db)]
+    BookingService -->|RestTemplate GET /movies, /screens, /seats| MovieService
 ```
 
 1. **`api-gateway` (Port 8080)**: Central gateway that intercepts client requests, performs JWT signature checks, and propagates authorization details (`X-User-Email`, `X-User-Role`) downstream.
 2. **`auth-service` (Port 8081)**: Issue-point for user signup/login and JWT credentials generation.
 3. **`movie-service` (Port 8082)**: Handles MongoDB CRUD operations for Locations, Theatres, Screens, Seats, and Movies. Restricts mutating requests based on role headers.
-4. **`booking-service` (Port 8083)**: Books tickets, executing a synchronous validation query to `movie-service` via `RestTemplate`.
+4. **`booking-service` (Port 8083)**: Manages movie screening schedules (Shows), dynamic seat layout status, and the ticket purchase workflow with atomic locking logic to prevent double bookings.
 
 ---
 
@@ -32,35 +33,50 @@ graph TD
 | **`api-gateway`** | `8080` | None | N/A (Token Validation Point) |
 | **`auth-service`** | `8081` | H2 (In-memory) | Public |
 | **`movie-service`** | `8082` | MongoDB (`mongodb://localhost:27017/catalog_db`) | Secured (Requires Gateway Headers) |
-| **`booking-service`**| `8083` | In-memory List | Secured (Requires Gateway Headers) |
+| **`booking-service`**| `8083` | MongoDB (`mongodb://localhost:27017/booking_db`) | Secured (Requires Gateway Headers) |
 
 ---
 
 ## Role-Based Access Control (RBAC)
 
-Downstream endpoints are secured inside `movie-service` using Spring Security method protection (`@PreAuthorize`). Access is granted based on roles forwarded by the Gateway:
+Access is granted based on roles forwarded by the Gateway:
 
-| Resource Path | HTTP Method | Allowed Roles |
-| :--- | :--- | :--- |
-| `/locations/**` | `GET` | `USER`, `THEATRE_OWNER`, `ADMIN` |
-| `/locations/**` | `POST`, `PUT`, `DELETE` | `ADMIN` only |
-| `/theatres/**` | `GET` | `USER`, `THEATRE_OWNER`, `ADMIN` |
-| `/theatres/**` | `POST`, `PUT`, `DELETE` | `THEATRE_OWNER`, `ADMIN` |
-| `/screens/**` | `GET` | `USER`, `THEATRE_OWNER`, `ADMIN` |
-| `/screens/**` | `POST`, `PUT`, `DELETE` | `THEATRE_OWNER`, `ADMIN` |
-| `/seats/**` | `GET` | `USER`, `THEATRE_OWNER`, `ADMIN` |
-| `/seats/**` | `POST`, `PUT`, `DELETE` | `THEATRE_OWNER`, `ADMIN` |
-| `/movies/**` | `GET` | `USER`, `THEATRE_OWNER`, `ADMIN` |
-| `/movies/**` | `POST`, `PUT`, `DELETE` | `THEATRE_OWNER`, `ADMIN` |
+| Resource Path | HTTP Method | Allowed Roles | Service |
+| :--- | :--- | :--- | :--- |
+| `/locations/**` | `GET` | `USER`, `THEATRE_OWNER`, `ADMIN` | `movie-service` |
+| `/locations/**` | `POST`, `PUT`, `DELETE` | `ADMIN` only | `movie-service` |
+| `/theatres/**`, `/screens/**`, `/seats/**`, `/movies/**` | `GET` | `USER`, `THEATRE_OWNER`, `ADMIN` | `movie-service` |
+| `/theatres/**`, `/screens/**`, `/seats/**`, `/movies/**` | `POST`, `PUT`, `DELETE` | `THEATRE_OWNER`, `ADMIN` | `movie-service` |
+| `/shows/**` | `GET` | `USER`, `THEATRE_OWNER`, `ADMIN` | `booking-service` |
+| `/shows/**` | `POST` | `THEATRE_OWNER`, `ADMIN` | `booking-service` |
+| `/booking/**` | `GET`, `POST` | `USER`, `THEATRE_OWNER`, `ADMIN` | `booking-service` |
 
 ---
 
-## MongoDB Document Links
+## Booking Flow & Seat Locking Logic
 
-- **Theatre** -> Links to Location via `locationId`.
-- **Screen** (Auditorium) -> Links to Theatre via `theatreId`.
-- **Seat** -> Links to Screen via `screenId`.
-- **Movie** -> Contains catalog metadata (title, genre, duration, rating, releaseDate).
+### 1. Booking Workflow States
+Bookings cycle through the following states:
+`INITIATED` (Temporary hold on seats) ➔ `CONFIRMED` (Booking purchased successfully) or `CANCELLED` (Hold released).
+
+### 2. Double-Booking Prevention (Atomic Locking)
+To prevent two concurrent threads from booking the same seat:
+- Individual seat states are stored in the `show_seats` collection with an ID of `showId_seatId`.
+- Each seat has a status of `AVAILABLE`, `LOCKED` (temporary for 5 minutes), or `BOOKED`.
+- When reserving seats (`POST /booking/lock`), the service runs an **atomic update** using MongoDB's `findAndModify` command:
+  ```java
+  Query query = new Query(Criteria.where("_id").is(showSeatId)
+          .orOperator(
+                  Criteria.where("status").is("AVAILABLE"),
+                  Criteria.where("status").is("LOCKED").and("lockedUntil").lt(LocalDateTime.now()),
+                  Criteria.where("status").is("LOCKED").and("userEmail").is(currentUserEmail)
+          ));
+  Update update = new Update()
+          .set("status", "LOCKED")
+          .set("lockedUntil", LocalDateTime.now().plusMinutes(5))
+          .set("userEmail", currentUserEmail);
+  ```
+- If `findAndModify` returns `null` for any of the requested seats, the seat is already occupied or held by another user. The transaction fails immediately, rollback logic releases any seats locked during that call, and a `400 Bad Request` is returned to the user.
 
 ---
 
@@ -85,97 +101,66 @@ cd api-gateway && ./mvnw spring-boot:run
 
 ---
 
-## Testing API Endpoints (via Port 8080)
+## Testing API Endpoints (via Port 8080 Gateway)
 
 ### 1. Register & Login Users (Public Routes)
-Register different accounts (e.g., `user@test.com` with role `USER`, `owner@test.com` with role `THEATRE_OWNER`, and `admin@test.com` with role `ADMIN`).
-Use `POST /auth/register` then `POST /auth/login` to obtain the corresponding **Bearer Tokens**.
+Register different accounts. Use `POST /auth/register` then `POST /auth/login` to obtain the corresponding **Bearer Tokens**.
 
 ---
 
-### 2. Location APIs (ADMIN only for write operations)
-- **POST `/locations`** (Requires Admin Token)
+### 2. Show Scheduling (THEATRE_OWNER or ADMIN only)
+- **POST `/shows`**
 ```json
 {
-  "name": "Nexus Koramangala",
-  "city": "Bangalore",
-  "state": "Karnataka"
+  "movieId": "<paste_movie_mongodb_id>",
+  "screenId": "<paste_screen_mongodb_id>",
+  "startTime": "2026-06-17T18:00:00",
+  "endTime": "2026-06-17T20:30:00"
 }
 ```
-*Copy the returned location `"id"`.*
+*Creates show, fetches details from movie-service via RestTemplate, and generates the layout of available seats in the booking database.*
+
+- **GET `/shows`**
+  Fetch all created screening times.
 
 ---
 
-### 3. Theatre APIs (THEATRE_OWNER or ADMIN only for write operations)
-- **POST `/theatres`** (Requires Theatre Owner/Admin Token)
+### 3. Seat Layout Map (All Roles)
+- **GET `/booking/show/{showId}/seats`**
+  Returns dynamic layout of seats (AVAILABLE, LOCKED, or BOOKED) for the selected show.
+
+---
+
+### 4. Booking Flow APIs (All Roles)
+
+#### Step A: Lock Seats (Initiate Booking)
+- **POST `/booking/lock`**
 ```json
 {
-  "name": "PVR IMAX",
-  "locationId": "<paste_location_id_here>",
-  "address": "Hosur Rd, Koramangala"
+  "showId": "<paste_show_id>",
+  "seatIds": ["seat-A1", "seat-A2"]
 }
 ```
-*Copy the returned theatre `"id"`.*
+*Locks seats for 5 minutes and returns a booking document in `INITIATED` status with calculated totalPrice.*
 
-- **GET `/theatres?page=0&size=10&sortBy=name&direction=asc`** (All roles)
-  Retrieves paginated, sorted list of theatres.
-
----
-
-### 4. Screen / Auditorium APIs (THEATRE_OWNER or ADMIN for write operations)
-- **POST `/screens`**
+#### Step B: Confirm Booking (Complete Purchase)
+- **POST `/booking/confirm`**
 ```json
 {
-  "name": "Screen 1 - 3D IMAX",
-  "theatreId": "<paste_theatre_id_here>",
-  "totalSeats": 150
+  "bookingId": "<paste_booking_id>"
 }
 ```
-*Copy the returned screen `"id"`.*
+*Transitions seat status from LOCKED to BOOKED and marks booking as `CONFIRMED`.*
 
----
-
-### 5. Seat Layout APIs (THEATRE_OWNER or ADMIN for write operations)
-- **POST `/seats/bulk`** (Generate seat matrix)
-```json
-[
-  { "screenId": "<paste_screen_id_here>", "rowName": "A", "seatNumber": 1, "type": "GOLD", "price": 300.00 },
-  { "screenId": "<paste_screen_id_here>", "rowName": "A", "seatNumber": 2, "type": "GOLD", "price": 300.00 },
-  { "screenId": "<paste_screen_id_here>", "rowName": "B", "seatNumber": 1, "type": "SILVER", "price": 180.00 }
-]
-```
-- **GET `/seats/screen/{screenId}`** (All roles)
-  Fetches full seat layout configured for the screen.
-
----
-
-### 6. Movie Catalog APIs (THEATRE_OWNER or ADMIN for write operations)
-- **POST `/movies`**
+#### Step C: Cancel Booking / Release Hold
+- **POST `/booking/cancel`**
 ```json
 {
-  "title": "Interstellar",
-  "genre": "Sci-Fi",
-  "duration": 169,
-  "rating": 8.6,
-  "releaseDate": "2014-11-07"
+  "bookingId": "<paste_booking_id>"
 }
 ```
-*Copy the returned movie `"id"`.*
+*Releases locks, returning seats to AVAILABLE, and marks booking status as `CANCELLED`.*
 
-- **GET `/movies?page=0&size=10&sortBy=rating&direction=desc`** (All roles)
-  Fetch movies catalog with custom page sizes, sorting by rating, release date, or title.
-
-- **GET `/movies/search?title=Inter&genre=Sci-Fi`** (All roles)
-  Fuzzy searches title or exact matches genre, with optional parameters.
-
----
-
-### 7. Create a Booking (USER/OWNER/ADMIN)
-- **POST `/booking`**
-```json
-{
-  "movieId": "<paste_mongodb_movie_id_here>",
-  "showTime": "19:30"
-}
-```
-*Returns `201 Created` with verified movie title retrieved from MongoDB.*
+#### Step D: Fetch User Bookings
+- **GET `/booking`**
+  Lists all booking history for the authenticated user.
